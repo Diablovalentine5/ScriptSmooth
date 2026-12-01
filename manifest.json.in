@@ -1,0 +1,7 @@
+{
+    "name": "ScriptSmooth",
+    "entry": "ScriptSmooth.dll",
+    "version": "@PROJECT_VERSION@",
+    "type": "preload-native",
+    "author": "ScriptSmooth contributors"
+}

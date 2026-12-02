@@ -1,0 +1,28 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and package
+        shell: pwsh
+        run: |
+          $cm = Get-ChildItem -Recurse -Filter CMakeLists.txt | Select-Object -First 1
+          if (-not $cm) { throw "CMakeLists.txt not found - upload the project files" }
+          Set-Location $cm.DirectoryName
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { exit 1 }
+          Compress-Archive -Path build/package/ScriptSmooth/* -DestinationPath "$env:GITHUB_WORKSPACE/ScriptSmooth.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScriptSmooth
+          path: ScriptSmooth.zip

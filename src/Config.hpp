@@ -20,18 +20,26 @@ struct Config {
     bool  disablePowerThrottling = true;
 
     // [threads]
-    int    hotThreadCount         = 3;     // main / render / server(script) thread on the client
+    // Lower-case substrings of thread names (names as seen on Bedrock 1.21.x GDK).
+    std::vector<std::string> criticalNames{"minecraft main thread", "mc_server", "rendering pool(0)"};
+    std::vector<std::string> workerNames{"streaming pool", "io thread", "leveldb"};
+    std::vector<std::string> lowerNames;   // set to below-normal priority
+    int    hotThreadCount         = 1;     // extra busy threads picked automatically (besides critical ones)
     double hotThreadMinUsage      = 0.20;  // fraction of one core
     int    hotThreadPriority      = THREAD_PRIORITY_ABOVE_NORMAL;
     bool   preferPerformanceCores = true;  // hybrid Intel CPUs: keep hot threads off E-cores
     bool   avoidCpu0              = false; // keep hot threads off core 0 (where most interrupts land)
     bool   highQoS                = true;  // opt hot threads out of EcoQoS / power throttling
-    std::vector<std::string> boostNames;   // lower-case substrings, always treated as hot
-    std::vector<std::string> lowerNames;   // lower-case substrings, set to below-normal
+
+    // [cores]
+    bool coreLayout           = true; // master switch for the two options below
+    bool sameCacheForCritical = true; // dual-CCD CPUs: keep critical threads on one CCD (largest L3)
+    int  reservedCores        = 4;    // physical cores kept free of worker pools (capped at 1/4 of the CPU)
 
     // [monitor]
     int sampleIntervalMs    = 50;
     int hitchThresholdMs    = 100;
+    int freezeThresholdMs   = 1000; // longer than this = loading/saving freeze, reported separately
     int reportIntervalSec   = 60;
     int dumpThreadsAfterSec = 45;
     int maxHitchLinesPerReport = 20;

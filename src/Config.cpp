@@ -113,6 +113,10 @@ Config Config::load(const std::wstring& path, bool& fileFound) {
     }
     readBool(m, "system.disablepowerthrottling", c.disablePowerThrottling);
 
+    // "boostNames" is the v1.0 name of criticalNames.
+    if (auto v = find(m, "threads.boostnames"); v && !trim(*v).empty()) c.criticalNames = splitList(*v);
+    if (auto v = find(m, "threads.criticalnames")) c.criticalNames = splitList(*v);
+    if (auto v = find(m, "threads.workernames")) c.workerNames = splitList(*v);
     readInt(m, "threads.hotthreadcount", c.hotThreadCount, 0, 8);
     int minUsagePct = static_cast<int>(c.hotThreadMinUsage * 100.0);
     readInt(m, "threads.hotthreadminusagepercent", minUsagePct, 1, 100);
@@ -124,11 +128,15 @@ Config Config::load(const std::wstring& path, bool& fileFound) {
     readBool(m, "threads.preferperformancecores", c.preferPerformanceCores);
     readBool(m, "threads.avoidcpu0", c.avoidCpu0);
     readBool(m, "threads.highqos", c.highQoS);
-    if (auto v = find(m, "threads.boostnames")) c.boostNames = splitList(*v);
     if (auto v = find(m, "threads.lowernames")) c.lowerNames = splitList(*v);
+
+    readBool(m, "cores.corelayout", c.coreLayout);
+    readBool(m, "cores.samecacheforcritical", c.sameCacheForCritical);
+    readInt(m, "cores.reservedcores", c.reservedCores, 0, 64);
 
     readInt(m, "monitor.sampleintervalms", c.sampleIntervalMs, 10, 1000);
     readInt(m, "monitor.hitchthresholdms", c.hitchThresholdMs, 20, 60000);
+    readInt(m, "monitor.freezethresholdms", c.freezeThresholdMs, c.hitchThresholdMs, 600000);
     readInt(m, "monitor.reportintervalsec", c.reportIntervalSec, 5, 3600);
     readInt(m, "monitor.dumpthreadsaftersec", c.dumpThreadsAfterSec, 0, 3600);
     readInt(m, "monitor.maxhitchlinesperreport", c.maxHitchLinesPerReport, 0, 1000);

@@ -5,18 +5,22 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_set>
 #include <vector>
 
 namespace ss {
 namespace {
 
-// A sample window counts as "saturated" when the thread was running for at least this
-// fraction of it. A hitch is a run of saturated windows on a hot thread.
+// A sample window counts as "saturated" when the thread ran for at least this fraction of it.
 constexpr double kSaturated = 0.85;
-// Threads whose normal load is already above this (e.g. an uncapped render thread that is
-// always at 100%) are not reported as hitching -- for them "busy" is the steady state.
+// Inside a run, one window that is at least this busy is treated as a dip, not the end of the run.
+// (A single short gap would otherwise split one long stall into several entries.)
+constexpr double kDip = 0.50;
+// Threads whose normal load is already above this are not reported as hitching:
+// for them "busy" is the steady state (e.g. an uncapped main/render thread).
 constexpr double kAlwaysBusy = 0.75;
+// A critical thread above this load for kBottleneckSec gets a one-time hint in the log.
+constexpr double kBottleneckLoad = 0.90;
+constexpr double kBottleneckSec  = 20.0;
 
 constexpr DWORD kThreadAccessFull = THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION |
                                     THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
@@ -63,10 +67,22 @@ bool matchesAny(const std::string& nameLower, const std::vector<std::string>& ne
     return false;
 }
 
+std::string joinList(const std::vector<std::string>& v) {
+    std::string s;
+    for (auto& x : v) {
+        if (!s.empty()) s += ", ";
+        s += x;
+    }
+    return s.empty() ? std::string("none") : s;
+}
+
 } // namespace
 
 std::string Governor::ThreadInfo::label() const {
     return std::format("'{}' (tid {})", name.empty() ? std::string("<unnamed>") : name, tid);
+}
+std::string Governor::ThreadInfo::shortName() const {
+    return name.empty() ? std::format("tid {}", tid) : name;
 }
 
 Governor::Governor(Config cfg) : cfg_(std::move(cfg)) {}
@@ -91,7 +107,6 @@ void Governor::applyProcessTweaks() {
     }
 
     if (cfg_.disablePowerThrottling && A.SetProcessInformation) {
-        // ControlMask = "we are taking control of these", StateMask = 0 = "turn them off".
         api::PowerThrottlingState s{
             api::kPowerThrottlingVersion,
             api::kThrottleExecutionSpeed | api::kThrottleIgnoreTimerResolution,
@@ -133,6 +148,41 @@ void Governor::applyProcessTweaks() {
     }
 }
 
+void Governor::logLayout() {
+    const auto& L = layout_;
+    if (L.hybrid)
+        log::info(
+            "CPU: {} logical processors on {} cores, hybrid ({} on performance cores)",
+            L.logical,
+            L.physicalCores,
+            L.perfLogical
+        );
+    else
+        log::info("CPU: {} logical processors on {} cores", L.logical, L.physicalCores);
+
+    if (L.cacheNarrowed)
+        log::info(
+            "CPU has {} L3 cache domains (CCDs): critical threads kept on one ({:.0f} MB L3, {} logical processors)",
+            L.cacheDomains,
+            L.chosenCacheMB,
+            L.critical.size()
+        );
+    else if (!L.critical.empty())
+        log::info("Critical threads limited to {} logical processors", L.critical.size());
+
+    if (L.reservedCores > 0)
+        log::info(
+            "Reserved {} core(s) [{}] for critical threads; worker pools ({}) kept off them",
+            L.reservedCores,
+            L.reservedList,
+            joinList(cfg_.workerNames)
+        );
+    else if (cfg_.coreLayout && cfg_.reservedCores > 0)
+        log::info("Not enough cores to reserve any (needs at least 6 physical cores)");
+
+    log::info("Critical thread names: {}", joinList(cfg_.criticalNames));
+}
+
 // QueryThreadCycleTime reports cycles, not time. Measure how many "cycles" one fully busy
 // second is on this machine by spinning briefly on our own thread.
 void Governor::calibrate() {
@@ -153,7 +203,7 @@ void Governor::calibrate() {
 }
 
 // ---------------------------------------------------------------------------
-// Thread discovery
+// Thread discovery & name rules
 // ---------------------------------------------------------------------------
 void Governor::refreshName(ThreadInfo& t) {
     auto fn = api::get().GetThreadDescription;
@@ -172,16 +222,30 @@ void Governor::refreshName(ThreadInfo& t) {
 
 void Governor::applyNameRules(ThreadInfo& t) {
     if (t.nameLower.empty()) return;
+    const auto& A = api::get();
 
-    if (!t.pinnedByName && matchesAny(t.nameLower, cfg_.boostNames)) {
-        t.pinnedByName = true;
-        log::info("Thread {} matches boostNames, will always be treated as hot", t.label());
+    if (!t.critical && matchesAny(t.nameLower, cfg_.criticalNames)) {
+        t.critical = true;
+        log::info("Critical thread found: {}", t.label());
     }
-    if (!t.lowered && !t.pinnedByName && matchesAny(t.nameLower, cfg_.lowerNames)) {
+
+    if (!t.critical && !t.worker && matchesAny(t.nameLower, cfg_.workerNames)) {
+        t.worker = true;
+        if (t.hot) setHot(t, false, "worker pool");
+        if (!layout_.workers.empty() && A.SetThreadSelectedCpuSets &&
+            A.SetThreadSelectedCpuSets(t.handle, layout_.workers.data(), static_cast<ULONG>(layout_.workers.size()))) {
+            t.workerPinned = true;
+            ++newWorkersPinned_;
+            log::debug("Worker {} kept off the reserved cores", t.label());
+        }
+    }
+
+    if (!t.lowered && !t.critical && matchesAny(t.nameLower, cfg_.lowerNames)) {
         int cur = GetThreadPriority(t.handle);
         if (cur != THREAD_PRIORITY_ERROR_RETURN && cur > THREAD_PRIORITY_BELOW_NORMAL &&
             SetThreadPriority(t.handle, THREAD_PRIORITY_BELOW_NORMAL)) {
             t.lowered = true;
+            if (t.hot) setHot(t, false, "lowerNames");
             log::info("Thread {} matches lowerNames, priority lowered to below_normal", t.label());
         }
     }
@@ -226,6 +290,11 @@ void Governor::discover() {
         refreshName(ref);
     }
     CloseHandle(snap);
+
+    if (newWorkersPinned_ > 0) {
+        log::info("Kept {} worker thread(s) off the reserved cores", newWorkersPinned_);
+        newWorkersPinned_ = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -255,9 +324,15 @@ void Governor::sample(double elapsedSec) {
                     t.usageAtRunStart = t.usage;
                     t.runMs           = t.lastBusyMs; // the run probably began inside the previous window
                 }
+                t.dipUsed = false;
                 t.runMs += busyMs;
             } else if (t.inRun) {
-                finishRun(t, busyMs);
+                if (frac >= kDip && !t.dipUsed) {
+                    t.dipUsed = true;
+                    t.runMs += busyMs;
+                } else {
+                    finishRun(t, busyMs);
+                }
             }
         } else if (t.inRun) {
             t.inRun = false;
@@ -266,27 +341,46 @@ void Governor::sample(double elapsedSec) {
 
         t.lastBusyMs = busyMs;
         t.usage += alpha * (frac - t.usage);
+        t.highLoadSec = t.usage >= kBottleneckLoad ? t.highLoadSec + elapsedSec : 0.0;
     }
 }
 
 void Governor::finishRun(ThreadInfo& t, double trailingBusyMs) {
     const double total = t.runMs + trailingBusyMs;
     t.inRun            = false;
+    t.dipUsed          = false;
     t.runMs            = 0.0;
 
     if (total < cfg_.hitchThresholdMs) return;
     if (t.usageAtRunStart >= kAlwaysBusy) return;
 
-    ++t.hitchCount;
-    t.hitchLongest = std::max(t.hitchLongest, total);
+    const bool canLog = winLinesLogged_ < static_cast<uint32_t>(cfg_.maxHitchLinesPerReport);
+
+    if (total >= cfg_.freezeThresholdMs) {
+        ++t.winFreezes;
+        ++winFreezes_;
+        ++totalFreezes_;
+        if (canLog) {
+            ++winLinesLogged_;
+            log::info(
+                "[freeze] ~{:.1f} s of non-stop work on {} (usually loading chunks, joining a world, "
+                "saving or a dimension change)",
+                total / 1000.0,
+                t.label()
+            );
+        }
+        return;
+    }
+
+    ++t.winHitches;
     ++winHitches_;
     ++totalHitches_;
-    totalLongest_ = std::max(totalLongest_, total);
-    if (total > winLongest_) {
-        winLongest_      = total;
+    totalLongestHitch_ = std::max(totalLongestHitch_, total);
+    if (total > winLongestHitch_) {
+        winLongestHitch_ = total;
         winLongestLabel_ = t.label();
     }
-    if (winLinesLogged_ < static_cast<uint32_t>(cfg_.maxHitchLinesPerReport)) {
+    if (canLog) {
         ++winLinesLogged_;
         log::info(
             "[hitch] ~{:.0f} ms of non-stop work on {} (its normal load is {:.0f}%)",
@@ -301,10 +395,28 @@ void Governor::finishRun(ThreadInfo& t, double trailingBusyMs) {
 // Hot-thread selection
 // ---------------------------------------------------------------------------
 void Governor::rebalance() {
+    // Critical threads are always hot.
+    for (auto& [tid, t] : threads_) {
+        if (t.critical && !t.hot && t.primed) setHot(t, true, "critical");
+
+        if ((t.critical || t.hot) && !t.bottleneckHinted && t.highLoadSec >= kBottleneckSec) {
+            t.bottleneckHinted = true;
+            log::info(
+                "[hint] {} has been {:.0f}%+ busy for {:.0f} s, so it is what limits the game. "
+                "If it is the main or render thread, cap your FPS a little below your average "
+                "(or use V-Sync) so it has headroom and frame times even out.",
+                t.label(),
+                kBottleneckLoad * 100.0,
+                t.highLoadSec
+            );
+        }
+    }
+
+    // Plus up to hotThreadCount other busy threads (never worker pools).
     std::vector<ThreadInfo*> ranked;
     ranked.reserve(threads_.size());
     for (auto& [tid, t] : threads_) {
-        if (t.primed && !t.lowered) ranked.push_back(&t);
+        if (t.primed && !t.lowered && !t.worker && !t.critical) ranked.push_back(&t);
     }
     std::sort(ranked.begin(), ranked.end(), [](const ThreadInfo* a, const ThreadInfo* b) {
         return a->usage > b->usage;
@@ -316,9 +428,8 @@ void Governor::rebalance() {
         ThreadInfo& t    = *ranked[r];
         const int   rank = static_cast<int>(r);
         // Hysteresis: once hot, a thread stays hot until it clearly falls out of the top set.
-        const bool want = t.pinnedByName || (rank < n && t.usage >= minU) ||
-                          (t.hot && rank < n + 1 && t.usage >= minU * 0.5);
-        if (want != t.hot) setHot(t, want, t.pinnedByName ? "name rule" : "cpu usage");
+        const bool want = (rank < n && t.usage >= minU) || (t.hot && rank < n + 1 && t.usage >= minU * 0.5);
+        if (want != t.hot) setHot(t, want, "cpu usage");
     }
 }
 
@@ -332,11 +443,11 @@ void Governor::setHot(ThreadInfo& t, bool hot, const char* reason) {
             t.savedPriority   = cur;
             t.priorityChanged = true;
         }
-        if (!cpuSets_.preferred.empty() && A.SetThreadSelectedCpuSets) {
+        if (!layout_.critical.empty() && A.SetThreadSelectedCpuSets) {
             t.cpuSetApplied = A.SetThreadSelectedCpuSets(
                 t.handle,
-                cpuSets_.preferred.data(),
-                static_cast<ULONG>(cpuSets_.preferred.size())
+                layout_.critical.data(),
+                static_cast<ULONG>(layout_.critical.size())
             );
         }
         if (cfg_.highQoS && A.SetThreadInformation) {
@@ -350,7 +461,7 @@ void Governor::setHot(ThreadInfo& t, bool hot, const char* reason) {
             reason,
             t.usage * 100.0,
             priorityName(GetThreadPriority(t.handle)),
-            t.cpuSetApplied ? "; performance cores" : "",
+            t.cpuSetApplied ? "; preferred cores" : "",
             t.qosApplied ? "; high QoS" : ""
         );
     } else {
@@ -360,7 +471,10 @@ void Governor::setHot(ThreadInfo& t, bool hot, const char* reason) {
             t.priorityChanged = false;
         }
         if (t.cpuSetApplied && A.SetThreadSelectedCpuSets) {
-            A.SetThreadSelectedCpuSets(t.handle, nullptr, 0);
+            if (t.worker && !layout_.workers.empty())
+                A.SetThreadSelectedCpuSets(t.handle, layout_.workers.data(), static_cast<ULONG>(layout_.workers.size()));
+            else
+                A.SetThreadSelectedCpuSets(t.handle, nullptr, 0);
             t.cpuSetApplied = false;
         }
         if (t.qosApplied && A.SetThreadInformation) {
@@ -368,10 +482,11 @@ void Governor::setHot(ThreadInfo& t, bool hot, const char* reason) {
             A.SetThreadInformation(t.handle, api::kThreadPowerThrottlingClass, &s, sizeof(s));
             t.qosApplied = false;
         }
-        t.hot   = false;
-        t.inRun = false;
-        t.runMs = 0.0;
-        log::info("Released {} (load now {:.0f}%)", t.label(), t.usage * 100.0);
+        t.hot     = false;
+        t.inRun   = false;
+        t.dipUsed = false;
+        t.runMs   = 0.0;
+        log::info("Released {} [{}; load now {:.0f}%]", t.label(), reason, t.usage * 100.0);
     }
 }
 
@@ -379,34 +494,57 @@ void Governor::setHot(ThreadInfo& t, bool hot, const char* reason) {
 // Reporting
 // ---------------------------------------------------------------------------
 void Governor::report(double windowSec) {
-    std::string hot;
+    // hitches per thread, most first
+    std::vector<ThreadInfo*> byHitches;
+    std::string              load;
     for (auto& [tid, t] : threads_) {
-        if (!t.hot) continue;
-        if (!hot.empty()) hot += ", ";
-        hot += std::format("{} {:.0f}%", t.label(), t.usage * 100.0);
+        if (t.winHitches > 0) byHitches.push_back(&t);
+        if (t.hot) {
+            if (!load.empty()) load += ", ";
+            load += std::format("{} {:.0f}%", t.shortName(), t.usage * 100.0);
+        }
     }
-    if (hot.empty()) hot = "none yet";
+    std::sort(byHitches.begin(), byHitches.end(), [](auto* a, auto* b) { return a->winHitches > b->winHitches; });
+    std::string split;
+    for (auto* t : byHitches) {
+        if (!split.empty()) split += ", ";
+        split += std::format("{} {}", t->shortName(), t->winHitches);
+    }
+    if (load.empty()) load = "none yet";
 
-    if (winHitches_ > 0) {
+    if (winHitches_ > 0 || winFreezes_ > 0) {
+        std::string hitchPart =
+            winHitches_ > 0 ? std::format(
+                                  "{} hitch(es) ({}), longest ~{:.0f} ms on {}",
+                                  winHitches_,
+                                  split,
+                                  winLongestHitch_,
+                                  winLongestLabel_
+                              )
+                            : std::string("no hitches");
         log::info(
-            "[report] last {:.0f}s: {} hitch(es), longest ~{:.0f} ms on {}{}. Session: {} hitch(es), longest ~{:.0f} ms. "
-            "Hot threads: {}",
+            "[report] last {:.0f}s: {}; {} loading freeze(s). Session: {} hitches, {} freezes, longest hitch ~{:.0f} ms. "
+            "Load: {}",
             windowSec,
-            winHitches_,
-            winLongest_,
-            winLongestLabel_,
-            winHitches_ > winLinesLogged_ ? std::format(" ({} not listed individually)", winHitches_ - winLinesLogged_)
-                                          : std::string(),
+            hitchPart,
+            winFreezes_,
             totalHitches_,
-            totalLongest_,
-            hot
+            totalFreezes_,
+            totalLongestHitch_,
+            load
         );
     } else {
-        log::debug("[report] last {:.0f}s: no hitches. Hot threads: {}", windowSec, hot);
+        log::debug("[report] last {:.0f}s: no hitches. Load: {}", windowSec, load);
     }
-    winHitches_     = 0;
-    winLongest_     = 0.0;
-    winLinesLogged_ = 0;
+
+    for (auto& [tid, t] : threads_) {
+        t.winHitches = 0;
+        t.winFreezes = 0;
+    }
+    winHitches_      = 0;
+    winFreezes_      = 0;
+    winLongestHitch_ = 0.0;
+    winLinesLogged_  = 0;
     winLongestLabel_.clear();
 }
 
@@ -416,14 +554,15 @@ void Governor::dumpThreads(const char* title) {
     std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->usage > b->usage; });
 
     log::info("---- {} ({} threads) ----", title, list.size());
-    log::info("   tid   load  priority       flags        name");
+    log::info("   tid   load  priority       flags                  name");
     for (auto* t : list) {
         std::string flags;
-        if (t->hot) flags += "hot ";
-        if (t->pinnedByName) flags += "named ";
+        if (t->critical) flags += "critical ";
+        else if (t->hot) flags += "hot ";
+        if (t->worker) flags += t->workerPinned ? "worker(moved) " : "worker ";
         if (t->lowered) flags += "lowered ";
         log::info(
-            "{:>6} {:>5.1f}%  {:<13}  {:<11}  {}",
+            "{:>6} {:>5.1f}%  {:<13}  {:<21}  {}",
             t->tid,
             t->usage * 100.0,
             priorityName(GetThreadPriority(t->handle)),
@@ -442,30 +581,18 @@ void Governor::run(const std::atomic<bool>& stop) {
     if (auto fn = api::get().SetThreadDescription) fn(GetCurrentThread(), L"ScriptSmooth governor");
 
     applyProcessTweaks();
-
-    cpuSets_ = queryCpuSets(cfg_.preferPerformanceCores, cfg_.avoidCpu0);
-    if (cpuSets_.hybrid) {
-        log::info(
-            "Hybrid CPU detected: {} of {} logical processors are performance cores",
-            cpuSets_.perfCount,
-            cpuSets_.total
-        );
-    } else {
-        log::info("CPU: {} logical processors (not hybrid)", cpuSets_.total);
-    }
-    if (!cpuSets_.preferred.empty())
-        log::info("Hot threads will prefer {} logical processors", cpuSets_.preferred.size());
-
+    layout_ = buildCpuLayout(cfg_);
+    logLayout();
     calibrate();
 
     // Let the game create its threads before we start ranking them.
     for (int i = 0; i < cfg_.startupDelaySec * 10 && !stop.load(); ++i) Sleep(100);
 
     log::info(
-        "Monitoring started (sample every {} ms, hitch threshold {} ms, {} hot thread(s))",
+        "Monitoring started (sample every {} ms, hitch threshold {} ms, freeze threshold {} ms)",
         cfg_.sampleIntervalMs,
         cfg_.hitchThresholdMs,
-        cfg_.hotThreadCount
+        cfg_.freezeThresholdMs
     );
 
     const ULONGLONG start          = GetTickCount64();
@@ -501,7 +628,7 @@ void Governor::run(const std::atomic<bool>& stop) {
             nextReport     = tick + static_cast<ULONGLONG>(cfg_.reportIntervalSec) * 1000;
         }
         if (!dumped && tick >= dumpAt) {
-            dumpThreads("Thread list (use these names for boostNames / lowerNames)");
+            dumpThreads("Thread list (names usable in criticalNames / workerNames / lowerNames)");
             dumped = true;
         }
     }

@@ -1,94 +1,80 @@
 # ScriptSmooth
 
 A `preload-native` mod for Minecraft Bedrock (Windows, via **LeviLauncher**) that reduces frame
-stutter and hitching caused by add-on scripts, and tells you which moments hitched so you can find
-the add-on responsible.
+stutter and hitching caused by add-on scripts and background work, and logs which thread hitched
+so you can find the cause.
 
 It does not hook Minecraft's code, so it doesn't depend on a particular game version and a game
 update won't break it.
 
-## Why add-ons cause hitches
+## How Bedrock uses its threads
 
-In single-player and LAN worlds, the client runs a built-in server on its own thread. Every
-behavior pack's scripts (`@minecraft/server`) run on that thread, one after another, inside the
-game tick. When several add-ons subscribe to the same events, run `system.runInterval` loops, or
-do heavy work at once, one tick can take 100–500 ms instead of 50 ms. You see that as a hitch.
+These are the thread names Bedrock 1.21 (GDK) uses:
 
-Windows makes it worse when it:
+| Thread | Does | Effect when it is late |
+|---|---|---|
+| `MINECRAFT MAIN THREAD` | client logic, UI, building each frame | **frame-time stutter** |
+| `MC_SERVER` | the world tick (20 per second) **and every add-on's scripts** | rubber-banding, mobs/blocks freezing, and stutter when the client waits on it |
+| `Rendering Pool(0)` | submitting rendering work to the GPU | frame-time stutter |
+| `Streaming Pool(n)`, `IO Thread`, `LevelDB` | chunk generation and loading, disk, world database | slow chunk loading only, as long as they don't take CPU from the threads above |
 
-* moves that thread onto a slow **E-core** (Intel 12th gen and newer),
-* puts the game into **Efficiency mode / EcoQoS** (very common on laptops),
-* lets background worker threads take the CPU the script thread needs, or
-* wakes sleeping threads late because of the default 15.6 ms timer.
+The game's own design keeps main-thread work and script work on one thread each. Add-on scripts
+can't be safely spread across several threads from outside the game, and a tick can't be split
+up. What a mod *can* do is make sure those threads never wait for a CPU, keep their data in one
+cache, and move everything else out of their way.
 
 ## What ScriptSmooth does
 
 | Feature | Effect |
 |---|---|
-| **Hot-thread governor** | Every 50 ms it measures the CPU use of every game thread and finds the busiest few: the main, render, and world/script threads. It raises them to *above normal* priority, so background threads can't take their CPU. |
-| **Performance-core preference** | On hybrid CPUs, it keeps those hot threads on P-cores so script-heavy ticks don't land on an E-core and run about 2× slower. |
-| **High QoS** | Opts the hot threads, and the whole process, out of Windows power throttling (EcoQoS). |
-| **1 ms timer** | Makes timed waits in the game's frame and tick pacing wake up on time. |
-| **Hitch detector** | Logs every stretch where a hot thread worked non-stop for longer than the threshold (100 ms by default), with which thread it was. It also writes a summary every minute. |
+| **Critical threads** | Main, server/script and render threads are boosted, opted out of EcoQoS, and kept on the preferred cores. |
+| **Same-CCD placement** | On CPUs with two L3 caches (Ryzen 7900/7950/9950 and X3D models), critical threads stay on one CCD, so the main and server threads share cache instead of passing data between dies. On X3D chips it picks the V-Cache CCD. |
+| **Reserved cores** | A few physical cores (up to 1/4 of the CPU; 4 on a 16-core) are off-limits to the worker pools. Chunk generation can use every other core, but it can no longer occupy all of them while a script-heavy tick or a frame is waiting. |
+| **P-cores only** (hybrid Intel) | Critical threads never land on E-cores. |
+| **1 ms timer, no power throttling** | Waits in frame and tick pacing wake up on time. |
+| **Hitch and freeze log** | `[hitch]` = a critical thread worked non-stop for 100 ms or more (stutter). `[freeze]` = more than 1 s (loading, saving, changing dimension). A summary every minute shows hitches per thread. |
+| **Bottleneck hint** | If the main thread is busy 90% or more of the time, the log says so. That means the FPS is limited by the CPU, and an FPS cap smooths frame times. |
 
-It never uses *realtime* or *time-critical* priorities, and it only undoes changes it made itself.
+## Reading the log
 
-## What it can't do
-
-No outside mod can make a slow script run faster. If one add-on does 400 ms of work in a single
-tick, that tick still takes 400 ms. ScriptSmooth gives the thread running the scripts the best
-conditions possible and helps you find the add-on that's doing it. Use the log to find it (below),
-then replace that add-on, lower its settings, or report it to its author.
+- **Hitches mostly on `MC_SERVER`:** the world tick, which includes add-on scripts, entities and
+  redstone. To find an add-on, turn off half your behavior packs, play the same way for a few
+  minutes, and compare the hitch counts in the `[report]` lines. Keep halving until you find it.
+- **Hitches mostly on `MINECRAFT MAIN THREAD`:** frame building, often UI-heavy packs,
+  render distance, or the main thread waiting on the server. Lower the render or simulation
+  distance, and cap FPS if the bottleneck hint appears.
+- **`[freeze]` lines:** usually joining a world or flying into new terrain. Expected, but a lower
+  simulation distance shortens them.
 
 ## Install
 
-1. Build it, or download the zip from the GitHub Actions run (see **Building**).
-2. In LeviLauncher, open your instance → **Mods** → **Import**. Choose **All files (\*.\*)** in
-   the file picker and select `ScriptSmooth.zip`.
-3. Launch the game. A `ScriptSmooth.log` file appears in the mod's folder
-   (`<instance>\mods\ScriptSmooth\`). If that folder can't be written to, the log goes to `%TEMP%`.
-
-The zip contains `manifest.json` with `"type": "preload-native"`, so LeviLauncher's native loader
-(or a LeviLamina PreLoader, if one is installed) loads it.
-
-## Finding the add-on that causes hitches
-
-1. Play normally for a few minutes, then close the game.
-2. Open `ScriptSmooth.log`. Look for lines like:
-   ```
-   [hitch] ~312 ms of non-stop work on 'Server' (tid 18244) (its normal load is 22%)
-   [report] last 60s: 7 hitch(es), longest ~312 ms on 'Server' (tid 18244). ...
-   ```
-   The thread names come from the game, so the exact names depend on your version. The thread
-   list written about 45 seconds after start shows them all.
-3. If the hitches are on the world/server thread, scripts or other world simulation are the
-   cause. Turn off half of your behavior packs, play the same way, and compare the hitch counts.
-   Keep halving until you find the add-on.
-4. Hitches on the render thread point to resource packs or shaders, not scripts.
+1. Build it (see **Building**) or download the zip from your GitHub Actions run.
+2. In LeviLauncher, open your instance → **Mods** → **Import**. Choose **All files (\*.\*)** and
+   select `ScriptSmooth.zip`. If you're upgrading, remove the old version first or replace its
+   files.
+3. Launch the game. `ScriptSmooth.log` appears in `<instance>\mods\ScriptSmooth\`, or in `%TEMP%`
+   if that folder can't be written to.
 
 ## Configuration
 
-Edit `config.ini` in the mod folder. Every option is explained in the file. These are the useful
-ones:
+Edit `config.ini` in the mod folder. Every option is explained in the file. The main ones:
 
-* `hotThreadCount`: 3 by default. Lower it to 2 on 4-core CPUs.
-* `preferPerformanceCores`: turn it off if you'd rather let Windows' Thread Director decide.
-* `boostNames` / `lowerNames`: after checking the thread list in the log, you can pin a thread as
-  hot, or push noisy background threads to *below normal*, by part of its name.
+* `criticalNames` / `workerNames`: which threads are which. The defaults match Bedrock 1.21. If an
+  update renames threads, check the thread list in the log (written about 45 s after start).
+* `[cores] reservedCores`: raise it for smoother play, lower it for faster chunk loading.
+  0 turns reservation off.
+* `[cores] sameCacheForCritical`: turn it off if you'd rather let Windows place the threads.
+* `coreLayout = false`: turns off all core placement and keeps the rest of the mod.
 * `hitchThresholdMs`: lower it, for example to 60, to catch smaller stutters.
-* `logLevel = debug`: also writes a "no hitches" line every interval.
 
 ## Building
 
-**GitHub, no local tools needed:** push this folder to a GitHub repository. The included workflow
-(`.github/workflows/build.yml`) builds it on Windows and uploads `ScriptSmooth.zip` as an artifact
-on the Actions tab.
+**On GitHub:** push this folder so that `.github/workflows/build.yml` is at the top level of the
+repository. The workflow builds `ScriptSmooth.zip` on the **Actions** tab.
 
-**Locally:** install Visual Studio 2022 with *Desktop development with C++* (it includes CMake),
-then run `build.bat`. The output is `ScriptSmooth.zip`, and the unzipped mod folder is in
-`build\package\ScriptSmooth\`.
+**Locally:** install Visual Studio 2022 with *Desktop development with C++*, then run `build.bat`.
 
 ## Uninstall
 
-Remove or disable it in LeviLauncher. It changes nothing on disk except its own log. All priority
-and power settings apply only to the running game process and reset when the game closes.
+Remove or disable it in LeviLauncher. Every priority, core and power setting applies only to the
+running game process and is gone when the game closes.

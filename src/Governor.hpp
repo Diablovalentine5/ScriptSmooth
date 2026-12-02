@@ -11,10 +11,13 @@
 
 namespace ss {
 
-// Watches every thread in the game process, finds the busiest ones (main, render and the
-// integrated-server thread that runs add-on scripts) and keeps them on fast cores at a
-// slightly higher priority. Also detects hitches: stretches where one of those threads
-// was pegged at 100% for longer than the threshold.
+// Watches every thread in the game process.
+//  * Critical threads (main, MC_SERVER = world tick + add-on scripts, render) are kept on
+//    one fast CPU cache domain, at raised priority and high QoS.
+//  * Worker pools (chunk streaming, IO, LevelDB) are kept off a few reserved cores, so the
+//    critical threads never queue behind them.
+//  * Hitches (a critical thread working non-stop past the threshold) are logged, with
+//    loading freezes reported separately.
 class Governor {
 public:
     explicit Governor(Config cfg);
@@ -35,27 +38,34 @@ private:
         bool    primed     = false;
         double  usage      = 0.0; // EWMA of fraction of one core, ~3 s time constant
         double  lastBusyMs = 0.0; // busy time in the previous sample window
+        double  highLoadSec = 0.0; // how long usage has been >= 90%
 
-        bool hot          = false;
-        bool pinnedByName = false;
-        bool lowered      = false;
+        bool critical        = false; // matches criticalNames
+        bool worker          = false; // matches workerNames
+        bool lowered         = false;
+        bool hot             = false;
         bool priorityChanged = false;
         bool cpuSetApplied   = false;
         bool qosApplied      = false;
+        bool workerPinned    = false;
+        bool bottleneckHinted = false;
         int  savedPriority   = THREAD_PRIORITY_NORMAL;
 
         // hitch tracking
         bool   inRun           = false;
-        double runMs           = 0.0; // busy ms accumulated in the current saturated run
+        bool   dipUsed         = false; // one short dip is tolerated inside a run
+        double runMs           = 0.0;
         double usageAtRunStart = 0.0;
 
-        uint32_t hitchCount   = 0;
-        double   hitchLongest = 0.0;
+        uint32_t winHitches = 0;
+        uint32_t winFreezes = 0;
 
         std::string label() const;
+        std::string shortName() const;
     };
 
     void applyProcessTweaks();
+    void logLayout();
     void calibrate();
     void discover();
     void refreshName(ThreadInfo& t);
@@ -67,21 +77,25 @@ private:
     void report(double windowSec);
     void dumpThreads(const char* title);
 
-    Config  cfg_;
-    CpuSets cpuSets_;
-    double  cyclesPerSec_ = 0.0;
-    DWORD   selfTid_      = 0;
+    Config    cfg_;
+    CpuLayout layout_;
+    double    cyclesPerSec_ = 0.0;
+    DWORD     selfTid_      = 0;
 
     std::unordered_map<DWORD, ThreadInfo> threads_;
 
+    uint32_t newWorkersPinned_ = 0;
+
     // per-report-window stats
     uint32_t    winHitches_ = 0;
-    double      winLongest_ = 0.0;
+    uint32_t    winFreezes_ = 0;
+    double      winLongestHitch_ = 0.0;
     std::string winLongestLabel_;
     uint32_t    winLinesLogged_ = 0;
     // session totals
     uint64_t totalHitches_ = 0;
-    double   totalLongest_ = 0.0;
+    uint64_t totalFreezes_ = 0;
+    double   totalLongestHitch_ = 0.0;
 };
 
 } // namespace ss

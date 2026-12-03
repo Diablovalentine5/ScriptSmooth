@@ -172,7 +172,7 @@ void Governor::logLayout() {
 
     if (L.reservedCores > 0)
         log::info(
-            "Reserved {} core(s) [{}] for critical threads; worker pools ({}) kept off them",
+            "Reserved {} core(s) (logical processors {}) for critical threads; worker pools ({}) kept off them",
             L.reservedCores,
             L.reservedList,
             joinList(cfg_.workerNames)
@@ -274,7 +274,12 @@ void Governor::discover() {
 
         auto it = threads_.find(te.th32ThreadID);
         if (it != threads_.end()) {
-            if (it->second.name.empty()) refreshName(it->second); // games often name threads after start
+            // Games often name threads shortly after creating them; many never get a name,
+            // so stop asking after a few scans.
+            if (it->second.name.empty() && it->second.nameTries < 4) {
+                ++it->second.nameTries;
+                refreshName(it->second);
+            }
             continue;
         }
 
@@ -284,8 +289,9 @@ void Governor::discover() {
 
         const DWORD tid = te.th32ThreadID;
         ThreadInfo  t;
-        t.tid     = tid;
-        t.handle  = h;
+        t.tid       = tid;
+        t.handle    = h;
+        t.nameTries = 1;
         auto& ref = threads_.emplace(tid, std::move(t)).first->second;
         refreshName(ref);
     }
@@ -300,7 +306,14 @@ void Governor::discover() {
 // ---------------------------------------------------------------------------
 // Sampling & hitch detection
 // ---------------------------------------------------------------------------
-void Governor::sample(double elapsedSec) {
+// `now` must be taken immediately before this call: the window is measured from the previous
+// sample's timestamp to `now`, and the cycle counters are read right here. (v1.1 took the
+// timestamp before the thread scan and read the counters after it, so every scan made busy
+// threads look saturated for one window -> false ~120 ms "hitches" every 2 s.)
+void Governor::sample(double now) {
+    const double elapsedSec = now - lastSampleTime_;
+    if (elapsedSec < 0.001) return;
+    lastSampleTime_ = now;
     const double elapsedMs = elapsedSec * 1000.0;
     const double alpha     = 1.0 - std::exp(-elapsedSec / 3.0);
 
@@ -511,6 +524,16 @@ void Governor::report(double windowSec) {
         split += std::format("{} {}", t->shortName(), t->winHitches);
     }
     if (load.empty()) load = "none yet";
+    const std::string overhead =
+        scanCount_ > 0 ? std::format(
+                             " | ScriptSmooth thread scan: {:.1f} ms avg, {:.1f} ms max",
+                             scanMsTotal_ / scanCount_,
+                             scanMsMax_
+                         )
+                       : std::string();
+    scanMsTotal_ = 0.0;
+    scanMsMax_   = 0.0;
+    scanCount_   = 0;
 
     if (winHitches_ > 0 || winFreezes_ > 0) {
         std::string hitchPart =
@@ -524,17 +547,18 @@ void Governor::report(double windowSec) {
                             : std::string("no hitches");
         log::info(
             "[report] last {:.0f}s: {}; {} loading freeze(s). Session: {} hitches, {} freezes, longest hitch ~{:.0f} ms. "
-            "Load: {}",
+            "Load: {}{}",
             windowSec,
             hitchPart,
             winFreezes_,
             totalHitches_,
             totalFreezes_,
             totalLongestHitch_,
-            load
+            load,
+            overhead
         );
     } else {
-        log::debug("[report] last {:.0f}s: no hitches. Load: {}", windowSec, load);
+        log::info("[report] last {:.0f}s: no hitches. Load: {}{}", windowSec, load, overhead);
     }
 
     for (auto& [tid, t] : threads_) {
@@ -603,21 +627,24 @@ void Governor::run(const std::atomic<bool>& stop) {
     bool            dumped         = cfg_.dumpThreadsAfterSec == 0;
     const ULONGLONG dumpAt         = start + static_cast<ULONGLONG>(cfg_.dumpThreadsAfterSec) * 1000;
 
-    double last = qpcSeconds();
+    lastSampleTime_ = qpcSeconds();
     while (!stop.load()) {
         Sleep(static_cast<DWORD>(cfg_.sampleIntervalMs));
-        const double    now     = qpcSeconds();
-        const double    elapsed = now - last;
-        const ULONGLONG tick    = GetTickCount64();
+        const ULONGLONG tick = GetTickCount64();
 
         if (tick >= nextDiscover) {
+            const double t0 = qpcSeconds();
             discover();
-            nextDiscover = tick + 2000;
+            const double ms = (qpcSeconds() - t0) * 1000.0;
+            scanMsTotal_ += ms;
+            scanMsMax_ = std::max(scanMsMax_, ms);
+            ++scanCount_;
+            // Scan quickly while the game is starting up, then settle to the configured interval.
+            nextDiscover = tick + (tick - start < 30000 ? 2000 : static_cast<ULONGLONG>(cfg_.scanIntervalMs));
         }
-        if (elapsed > 0.001) {
-            sample(elapsed);
-            last = now;
-        }
+        // Timestamp and cycle counters are read back to back (see sample()).
+        const double now = qpcSeconds();
+        sample(now);
         if (tick >= nextRebalance) {
             rebalance();
             nextRebalance = tick + 1000;

@@ -38,6 +38,7 @@ struct Config {
 
     // [monitor]
     int sampleIntervalMs    = 50;
+    int scanIntervalMs      = 5000; // how often new threads are looked for
     int hitchThresholdMs    = 100;
     int freezeThresholdMs   = 1000; // longer than this = loading/saving freeze, reported separately
     int reportIntervalSec   = 60;

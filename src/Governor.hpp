@@ -33,6 +33,7 @@ private:
         HANDLE      handle = nullptr;
         std::string name;      // UTF-8, may be empty
         std::string nameLower;
+        int         nameTries = 0; // unnamed threads are re-checked a few times, then left alone
 
         ULONG64 lastCycles = 0;
         bool    primed     = false;
@@ -70,7 +71,7 @@ private:
     void discover();
     void refreshName(ThreadInfo& t);
     void applyNameRules(ThreadInfo& t);
-    void sample(double elapsedSec);
+    void sample(double now);
     void finishRun(ThreadInfo& t, double trailingBusyMs);
     void rebalance();
     void setHot(ThreadInfo& t, bool hot, const char* reason);
@@ -80,6 +81,11 @@ private:
     Config    cfg_;
     CpuLayout layout_;
     double    cyclesPerSec_ = 0.0;
+    double    lastSampleTime_ = 0.0;
+    // cost of the thread scan, shown in the report
+    double    scanMsTotal_ = 0.0;
+    double    scanMsMax_   = 0.0;
+    uint32_t  scanCount_   = 0;
     DWORD     selfTid_      = 0;
 
     std::unordered_map<DWORD, ThreadInfo> threads_;

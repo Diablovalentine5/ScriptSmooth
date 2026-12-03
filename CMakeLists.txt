@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ScriptSmooth VERSION 1.1.0 LANGUAGES CXX)
+project(ScriptSmooth VERSION 1.2.0 LANGUAGES CXX)
 
 if(NOT MSVC)
     message(FATAL_ERROR "ScriptSmooth must be built with MSVC (Visual Studio 2022) or clang-cl for Windows x64.")

@@ -135,6 +135,7 @@ Config Config::load(const std::wstring& path, bool& fileFound) {
     readInt(m, "cores.reservedcores", c.reservedCores, 0, 64);
 
     readInt(m, "monitor.sampleintervalms", c.sampleIntervalMs, 10, 1000);
+    readInt(m, "monitor.scanintervalms", c.scanIntervalMs, 1000, 60000);
     readInt(m, "monitor.hitchthresholdms", c.hitchThresholdMs, 20, 60000);
     readInt(m, "monitor.freezethresholdms", c.freezeThresholdMs, c.hitchThresholdMs, 600000);
     readInt(m, "monitor.reportintervalsec", c.reportIntervalSec, 5, 3600);

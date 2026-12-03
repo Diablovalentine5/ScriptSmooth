@@ -164,9 +164,20 @@ CpuLayout buildCpuLayout(const Config& cfg) {
                 if (!reserved.count({e.group, e.core})) L.workers.push_back(e.id);
             }
             L.reservedCores = reserved.size();
-            for (auto& k : candidates) {
+            // Describe them as logical-processor ranges (what Task Manager shows), e.g. "2-9".
+            std::vector<std::pair<WORD, int>> lps;
+            for (auto& e : all) {
+                if (reserved.count({e.group, e.core})) lps.push_back({e.group, e.lp});
+            }
+            std::sort(lps.begin(), lps.end());
+            for (size_t i = 0; i < lps.size();) {
+                size_t j = i;
+                while (j + 1 < lps.size() && lps[j + 1].first == lps[i].first && lps[j + 1].second == lps[j].second + 1) ++j;
+                std::string prefix = lps[i].first == 0 ? std::string() : std::format("group {}: ", lps[i].first);
                 if (!L.reservedList.empty()) L.reservedList += ", ";
-                L.reservedList += k.first == 0 ? std::to_string(k.second) : std::format("{}:{}", k.first, k.second);
+                L.reservedList += j == i ? std::format("{}{}", prefix, lps[i].second)
+                                         : std::format("{}{}-{}", prefix, lps[i].second, lps[j].second);
+                i = j + 1;
             }
         }
     }
